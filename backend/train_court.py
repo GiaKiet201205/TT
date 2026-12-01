@@ -1,6 +1,5 @@
 from ultralytics import YOLO
 
-
 def train():
     model = YOLO("yolov8n-pose.pt")
     model.train(
