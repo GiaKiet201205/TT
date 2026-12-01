@@ -1,0 +1,6 @@
+path: ./datasets/shuttle
+train: images/train
+val: images/val
+names:
+  0: shuttlecock
+  1: racket

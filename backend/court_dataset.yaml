@@ -1,0 +1,6 @@
+path: ./datasets/court
+train: images/train
+val: images/val
+kpt_shape: [4, 3]
+names:
+  0: court
