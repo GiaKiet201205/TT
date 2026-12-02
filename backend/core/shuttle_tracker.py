@@ -30,6 +30,7 @@ class ShuttleTracker:
         self.prev_gray: np.ndarray | None = None
         self.trk: tuple[float, float, float, float, int] | None = None
         self.seg = 0
+        self.miss_count = 0
         self.zone = self._expand_flight_zone(zone)
 
     def set_zone(self, zone: np.ndarray) -> None:
@@ -56,8 +57,8 @@ class ShuttleTracker:
         h, w = frame.shape[:2]
         res = self.model.predict(
             frame,
-            imgsz=960,
-            conf=0.25,
+            conf=0.14,
+            iou=0.45,
             device=_DEVICE,
             verbose=False,
         )[0]
@@ -71,15 +72,18 @@ class ShuttleTracker:
         cls_list = res.boxes.cls.int().cpu().tolist()
 
         for (x1, y1, x2, y2), conf, cls_id in zip(xyxy_list, conf_list, cls_list):
+            c = float(conf)
             if cls_id == 1:
-                rackets.append((float(x1), float(y1), float(x2), float(y2)))
+                if c >= 0.22:
+                    rackets.append((float(x1), float(y1), float(x2), float(y2)))
                 continue
+
             cx = float((x1 + x2) / 2.0)
             cy = float((y1 + y2) / 2.0)
             ix = max(0, min(w - 1, int(cx)))
             iy = max(0, min(h - 1, int(cy)))
             if self.zone[iy, ix] > 0:
-                shuttles.append((cx, cy, float(conf)))
+                shuttles.append((cx, cy, c))
 
         return shuttles, rackets
 
@@ -144,7 +148,7 @@ class ShuttleTracker:
             pred_x = tx + vx
             pred_y = ty + vy
             speed = math.hypot(vx, vy)
-            gate = max(0.065 * self.width, speed * 1.7 + 22.0)
+            gate = max(0.065 * self.width, speed * 1.7 + 24.0)
 
             nearest = min(
                 cand,
@@ -152,22 +156,44 @@ class ShuttleTracker:
                 default=None,
             )
 
+            # Nếu YOLO miss ở frame cầu bay nhanh bị blur, dùng CV cứu trong vùng gate
+            if (nearest is None or math.hypot(nearest[0] - pred_x, nearest[1] - pred_y) >= gate) and self.model is not None:
+                cv_cand = self._detect_with_cv(gray, hsv, p_boxes)
+                nearest_cv = min(
+                    cv_cand,
+                    key=lambda item: math.hypot(item[0] - pred_x, item[1] - pred_y),
+                    default=None,
+                )
+                if nearest_cv is not None and math.hypot(nearest_cv[0] - pred_x, nearest_cv[1] - pred_y) < gate:
+                    nearest = nearest_cv
+
             if nearest is not None and math.hypot(nearest[0] - pred_x, nearest[1] - pred_y) < gate:
                 raw_vx = nearest[0] - tx
                 raw_vy = nearest[1] - ty
                 new_streak = streak + 1
                 self.trk = (nearest[0], nearest[1], raw_vx, raw_vy, new_streak)
-                if new_streak >= 2 or nearest[2] >= 0.55:
+                self.miss_count = 0
+                if new_streak >= 2 or nearest[2] >= 0.35:
                     pos = (nearest[0], nearest[1])
             else:
-                self.trk = None
-                self.seg += 1
+                self.miss_count += 1
+                # Cho phép mất tối đa 2 frame liên tiếp do bị che bởi người/lưới trước khi ngắt nét
+                if self.miss_count <= 2:
+                    self.trk = (pred_x, pred_y, vx, vy, streak)
+                else:
+                    self.trk = None
+                    self.miss_count = 0
+                    self.seg += 1
 
         if self.trk is None and cand:
-            best = max(cand, key=lambda item: item[2])
-            self.trk = (best[0], best[1], 0.0, 0.0, 1)
-            if best[2] >= 0.55:
-                pos = (best[0], best[1])
+            # Khi khởi tạo track mới, chỉ nhận ứng viên có độ tin cậy tốt (>= 0.22)
+            strong = [item for item in cand if item[2] >= 0.22]
+            if strong:
+                best = max(strong, key=lambda item: item[2])
+                self.trk = (best[0], best[1], 0.0, 0.0, 1)
+                self.miss_count = 0
+                if best[2] >= 0.45:
+                    pos = (best[0], best[1])
 
         self.prev2_gray = self.prev_gray
         self.prev_gray = gray
