@@ -6,7 +6,6 @@ const L = 13.4
 const COL = ['#f59e0b', '#ec4899', '#14b8a6', '#6366f1']
 const PREBUFFER_FRAMES = 120
 const RESUME_FRAMES = 60
-const autoPausedRef = useRef(false)
 
 const SEG = [
   [0, 0, W, 0], [W, 0, W, L], [W, L, 0, L], [0, L, 0, 0],

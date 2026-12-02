@@ -32,7 +32,8 @@ class ShuttleTracker:
         self.trk: tuple[float, float, float, float, int] | None = None
         self.seg = 0
         self.miss_count = 0
-        self.max_gap = 6  # Tối đa 6 frame mất dấu vẫn nối chung 1 đoạn quỹ đạo (seg)
+        self.static_count = 0
+        self.max_gap = 5
         self.zone = self._expand_flight_zone(zone)
 
     def set_zone(self, zone: np.ndarray) -> None:
@@ -52,14 +53,46 @@ class ShuttleTracker:
         expanded[0:y2, x1:x2] = 255
         return expanded
 
+    def _is_moving(self, gray: np.ndarray, cx: float, cy: float, radius: int = 10) -> bool:
+        """Kiểm tra điểm có thực sự chuyển động không (loại bỏ cột lưới, vạch sơn, logo đứng im)."""
+        if self.prev_gray is None:
+            return True
+        h, w = gray.shape[:2]
+        x1 = max(0, int(cx - radius))
+        y1 = max(0, int(cy - radius))
+        x2 = min(w, int(cx + radius + 1))
+        y2 = min(h, int(cy + radius + 1))
+        if x2 <= x1 or y2 <= y1:
+            return False
+        diff = cv2.absdiff(gray[y1:y2, x1:x2], self.prev_gray[y1:y2, x1:x2])
+        # Chỉ cần có ít nhất vài pixel thay đổi >= 16 là đang chuyển động
+        return int(np.max(diff)) >= 16 and int(np.sum(diff >= 14)) >= 3
+
+    def _in_player_shoe(
+        self,
+        cx: float,
+        cy: float,
+        p_boxes: list[tuple[float, float, float, float]] | None,
+    ) -> bool:
+        """Loại bỏ vùng bàn chân/giày trắng ở 22% đáy của mỗi VĐV."""
+        if not p_boxes:
+            return False
+        for x1, y1, x2, y2 in p_boxes:
+            bh = y2 - y1
+            if x1 - 6 <= cx <= x2 + 6 and (y2 - 0.22 * bh) <= cy <= y2 + 8:
+                return True
+        return False
+
     def _detect_yolo(
         self,
         frame: np.ndarray,
+        gray: np.ndarray,
+        p_boxes: list[tuple[float, float, float, float]] | None,
     ) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float, float]]]:
         h, w = frame.shape[:2]
         res = self.model.predict(
             frame,
-            conf=0.20,
+            conf=0.16,
             iou=0.45,
             device=_DEVICE,
             verbose=False,
@@ -84,8 +117,18 @@ class ShuttleTracker:
             cy = float((y1 + y2) / 2.0)
             ix = max(0, min(w - 1, int(cx)))
             iy = max(0, min(h - 1, int(cy)))
-            if self.zone[iy, ix] > 0:
-                shuttles.append((cx, cy, c))
+            if self.zone[iy, ix] == 0:
+                continue
+
+            # 1. Loại vật thể đứng im (đầu cột lưới, vạch trắng, logo...)
+            if not self._is_moving(gray, cx, cy):
+                continue
+
+            # 2. Loại giày trắng dưới chân VĐV (trừ khi độ tin cậy cực cao >= 0.78)
+            if c < 0.78 and self._in_player_shoe(cx, cy, p_boxes):
+                continue
+
+            shuttles.append((cx, cy, c))
 
         return shuttles, rackets
 
@@ -139,8 +182,7 @@ class ShuttleTracker:
     ) -> tuple[tuple[float, float, int] | None, list[tuple[float, float, float, float]]]:
         yolo_rackets: list[tuple[float, float, float, float]] = []
         if self.model is not None:
-            # Khi đã có YOLO thì KHÔNG dùng CV fallback để tránh nhảy bậy vào nền/VĐV
-            cand, yolo_rackets = self._detect_yolo(frame)
+            cand, yolo_rackets = self._detect_yolo(frame, gray, p_boxes)
         else:
             cand = self._detect_with_cv(gray, hsv, p_boxes)
 
@@ -152,7 +194,7 @@ class ShuttleTracker:
             pred_x = tx + vx * steps
             pred_y = ty + vy * steps
             speed = math.hypot(vx, vy)
-            gate = max(0.055 * self.width, speed * steps * 1.45 + 24.0)
+            gate = max(0.06 * self.width, speed * steps * 1.5 + 26.0)
 
             nearest = min(
                 cand,
@@ -163,26 +205,42 @@ class ShuttleTracker:
             if nearest is not None and math.hypot(nearest[0] - pred_x, nearest[1] - pred_y) < gate:
                 raw_vx = (nearest[0] - tx) / steps
                 raw_vy = (nearest[1] - ty) / steps
-                new_streak = streak + 1
-                self.trk = (nearest[0], nearest[1], raw_vx, raw_vy, new_streak)
-                self.miss_count = 0
-                if new_streak >= 2 or nearest[2] >= 0.45:
-                    pos = (nearest[0], nearest[1])
+                step_dist = math.hypot(nearest[0] - tx, nearest[1] - ty)
+
+                # Nếu điểm gần như đứng im quá 3 frame liên tiếp -> không phải cầu đang bay, hủy ngay
+                if step_dist < 2.2:
+                    self.static_count += 1
+                else:
+                    self.static_count = 0
+
+                if self.static_count >= 3:
+                    self.trk = None
+                    self.miss_count = 0
+                    self.static_count = 0
+                    self.seg += 1
+                else:
+                    new_streak = streak + 1
+                    self.trk = (nearest[0], nearest[1], raw_vx, raw_vy, new_streak)
+                    self.miss_count = 0
+                    if new_streak >= 2 or nearest[2] >= 0.30:
+                        pos = (nearest[0], nearest[1])
             else:
                 self.miss_count += 1
-                # KHÔNG trả về điểm bịa (pos = None); chỉ giữ lại track chờ tối đa max_gap frame
                 if self.miss_count > self.max_gap:
                     self.trk = None
                     self.miss_count = 0
+                    self.static_count = 0
                     self.seg += 1
 
         if self.trk is None and cand:
-            strong = [item for item in cand if item[2] >= 0.28]
+            strong = [item for item in cand if item[2] >= 0.20]
             if strong:
                 best = max(strong, key=lambda item: item[2])
                 self.trk = (best[0], best[1], 0.0, 0.0, 1)
                 self.miss_count = 0
-                if best[2] >= 0.48:
+                self.static_count = 0
+                # Hiển thị ngay nếu độ tin cậy ổn để không bị trễ ở cú đánh đầu
+                if best[2] >= 0.30:
                     pos = (best[0], best[1])
 
         self.prev2_gray = self.prev_gray
