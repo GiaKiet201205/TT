@@ -28,9 +28,11 @@ class ShuttleTracker:
         self.amax = 520.0 * s2
         self.prev2_gray: np.ndarray | None = None
         self.prev_gray: np.ndarray | None = None
+        # (last_real_x, last_real_y, vx, vy, streak)
         self.trk: tuple[float, float, float, float, int] | None = None
         self.seg = 0
         self.miss_count = 0
+        self.max_gap = 6  # Tối đa 6 frame mất dấu vẫn nối chung 1 đoạn quỹ đạo (seg)
         self.zone = self._expand_flight_zone(zone)
 
     def set_zone(self, zone: np.ndarray) -> None:
@@ -57,7 +59,7 @@ class ShuttleTracker:
         h, w = frame.shape[:2]
         res = self.model.predict(
             frame,
-            conf=0.14,
+            conf=0.20,
             iou=0.45,
             device=_DEVICE,
             verbose=False,
@@ -74,7 +76,7 @@ class ShuttleTracker:
         for (x1, y1, x2, y2), conf, cls_id in zip(xyxy_list, conf_list, cls_list):
             c = float(conf)
             if cls_id == 1:
-                if c >= 0.22:
+                if c >= 0.25:
                     rackets.append((float(x1), float(y1), float(x2), float(y2)))
                 continue
 
@@ -137,6 +139,7 @@ class ShuttleTracker:
     ) -> tuple[tuple[float, float, int] | None, list[tuple[float, float, float, float]]]:
         yolo_rackets: list[tuple[float, float, float, float]] = []
         if self.model is not None:
+            # Khi đã có YOLO thì KHÔNG dùng CV fallback để tránh nhảy bậy vào nền/VĐV
             cand, yolo_rackets = self._detect_yolo(frame)
         else:
             cand = self._detect_with_cv(gray, hsv, p_boxes)
@@ -145,10 +148,11 @@ class ShuttleTracker:
 
         if self.trk is not None:
             tx, ty, vx, vy, streak = self.trk
-            pred_x = tx + vx
-            pred_y = ty + vy
+            steps = self.miss_count + 1
+            pred_x = tx + vx * steps
+            pred_y = ty + vy * steps
             speed = math.hypot(vx, vy)
-            gate = max(0.065 * self.width, speed * 1.7 + 24.0)
+            gate = max(0.055 * self.width, speed * steps * 1.45 + 24.0)
 
             nearest = min(
                 cand,
@@ -156,43 +160,29 @@ class ShuttleTracker:
                 default=None,
             )
 
-            # Nếu YOLO miss ở frame cầu bay nhanh bị blur, dùng CV cứu trong vùng gate
-            if (nearest is None or math.hypot(nearest[0] - pred_x, nearest[1] - pred_y) >= gate) and self.model is not None:
-                cv_cand = self._detect_with_cv(gray, hsv, p_boxes)
-                nearest_cv = min(
-                    cv_cand,
-                    key=lambda item: math.hypot(item[0] - pred_x, item[1] - pred_y),
-                    default=None,
-                )
-                if nearest_cv is not None and math.hypot(nearest_cv[0] - pred_x, nearest_cv[1] - pred_y) < gate:
-                    nearest = nearest_cv
-
             if nearest is not None and math.hypot(nearest[0] - pred_x, nearest[1] - pred_y) < gate:
-                raw_vx = nearest[0] - tx
-                raw_vy = nearest[1] - ty
+                raw_vx = (nearest[0] - tx) / steps
+                raw_vy = (nearest[1] - ty) / steps
                 new_streak = streak + 1
                 self.trk = (nearest[0], nearest[1], raw_vx, raw_vy, new_streak)
                 self.miss_count = 0
-                if new_streak >= 2 or nearest[2] >= 0.35:
+                if new_streak >= 2 or nearest[2] >= 0.45:
                     pos = (nearest[0], nearest[1])
             else:
                 self.miss_count += 1
-                # Cho phép mất tối đa 2 frame liên tiếp do bị che bởi người/lưới trước khi ngắt nét
-                if self.miss_count <= 2:
-                    self.trk = (pred_x, pred_y, vx, vy, streak)
-                else:
+                # KHÔNG trả về điểm bịa (pos = None); chỉ giữ lại track chờ tối đa max_gap frame
+                if self.miss_count > self.max_gap:
                     self.trk = None
                     self.miss_count = 0
                     self.seg += 1
 
         if self.trk is None and cand:
-            # Khi khởi tạo track mới, chỉ nhận ứng viên có độ tin cậy tốt (>= 0.22)
-            strong = [item for item in cand if item[2] >= 0.22]
+            strong = [item for item in cand if item[2] >= 0.28]
             if strong:
                 best = max(strong, key=lambda item: item[2])
                 self.trk = (best[0], best[1], 0.0, 0.0, 1)
                 self.miss_count = 0
-                if best[2] >= 0.45:
+                if best[2] >= 0.48:
                     pos = (best[0], best[1])
 
         self.prev2_gray = self.prev_gray

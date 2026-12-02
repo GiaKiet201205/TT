@@ -4,8 +4,9 @@ import './style.css'
 const W = 6.1
 const L = 13.4
 const COL = ['#f59e0b', '#ec4899', '#14b8a6', '#6366f1']
-const PREBUFFER_FRAMES = 75
-const RESUME_FRAMES = 45
+const PREBUFFER_FRAMES = 120
+const RESUME_FRAMES = 60
+const autoPausedRef = useRef(false)
 
 const SEG = [
   [0, 0, W, 0], [W, 0, W, L], [W, L, 0, L], [0, L, 0, 0],
@@ -235,6 +236,30 @@ export default function App() {
           for (let i = 0; i < items.length; i++) {
             const it = items[i]
             framesRef.current[it.idx] = { p: it.p, s: it.s }
+            if (it.s) {
+  for (let back = 2; back <= 6; back++) {
+    const prevIdx = it.idx - back
+    if (prevIdx < 0) break
+    const prevS = framesRef.current[prevIdx]?.s
+    if (!prevS) continue
+    if (prevS[2] === it.s[2]) {
+      const dist = Math.hypot(it.s[0] - prevS[0], it.s[1] - prevS[1])
+      if (dist < 110 * back) {
+        for (let k = prevIdx + 1; k < it.idx; k++) {
+          if (framesRef.current[k] && !framesRef.current[k].s) {
+            const t = (k - prevIdx) / back
+            framesRef.current[k].s = [
+              Math.round(prevS[0] + (it.s[0] - prevS[0]) * t),
+              Math.round(prevS[1] + (it.s[1] - prevS[1]) * t),
+              it.s[2],
+            ]
+          }
+        }
+      }
+    }
+    break
+  }
+}
             if (it.newHit) newHits.push(it.newHit)
             lastItem = it
           }
@@ -316,11 +341,11 @@ export default function App() {
         const idx = Math.max(0, Math.floor(nowT * curMeta.fps + 0.25))
         const list = framesRef.current
 
-        if (curStatus === 'streaming' && !el.paused && idx >= list.length - 3) {
-          el.pause()
-        } else if (curStatus === 'streaming' && el.paused && startedPlayRef.current && idx < list.length - RESUME_FRAMES) {
-          el.play().catch(() => {})
-        }
+        // if (curStatus === 'streaming' && !el.paused && idx >= list.length - 3) {
+        //   el.pause()
+        // } else if (curStatus === 'streaming' && el.paused && startedPlayRef.current && idx < list.length - RESUME_FRAMES) {
+        //   el.play().catch(() => {})
+        // }
 
         const fr = list[Math.min(idx, Math.max(0, list.length - 1))]
         const g = c.getContext('2d')
@@ -362,25 +387,22 @@ export default function App() {
         g.strokeStyle = 'rgba(250, 204, 21, 0.9)'
         g.lineWidth = lw * 2.0
         g.beginPath()
-        let prevS = null
-        for (let j = Math.max(0, idx - 12); j <= Math.min(idx, list.length - 1); j++) {
-          const s = list[j]?.s
-          if (!s) {
-            prevS = null
-            continue
-          }
-          if (
-            prevS &&
-            prevS[2] === s[2] &&
-            Math.hypot(s[0] - prevS[0], s[1] - prevS[1]) < 110
-          ) {
-            g.lineTo(s[0], s[1])
-          } else {
-            g.moveTo(s[0], s[1])
-          }
-          prevS = s
-        }
-        g.stroke()
+let prevS = null
+let prevJ = -1
+g.beginPath()
+for (let j = Math.max(0, idx - 14); j <= Math.min(idx, list.length - 1); j++) {
+  const s = list[j]?.s
+  if (!s) continue
+  const gap = prevJ >= 0 ? j - prevJ : 1
+  if (prevS && prevS[2] === s[2] && gap <= 4 && Math.hypot(s[0] - prevS[0], s[1] - prevS[1]) < 110 * gap) {
+    g.lineTo(s[0], s[1])
+  } else {
+    g.moveTo(s[0], s[1])
+  }
+  prevS = s
+  prevJ = j
+}
+g.stroke()
 
         const activeS = list[idx]?.s
         if (activeS) {
